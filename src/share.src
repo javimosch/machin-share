@@ -1,0 +1,262 @@
+// machin-share — a self-hostable file & paste drop, in one MFL binary.
+//
+// Drag a file into the page (or `curl -F`) and get a share link; paste text and get a
+// link too. No accounts, no Node, no database server — files live on disk, metadata in
+// an embedded SQLite file. Built for an SME that just needs a private transfer.sh.
+//
+// This app is the dogfood that drove machweb's multipart/form-data support: a browser
+// upload is multipart with a binary body, so the request is read binary-safe
+// (req.body_bytes), parsed with parse_multipart/multipart_file, and stored with
+// write_file_bytes. Downloads stream back via ok_bytes + a Content-Disposition header.
+//
+// Config (env): MACHSHARE_PORT (48300) · MACHSHARE_DIR (./machshare-data) ·
+//               MACHSHARE_MAX_MB (50) · MACHSHARE_TITLE ("machin-share").
+
+type FileRow struct {
+    id      string
+    name    string
+    ctype   string
+    size    int
+    kind    string   // "file" | "paste"
+    created int      // unix seconds
+}
+
+// ---- config ----
+
+func cfg_dir() (d) { d = env("MACHSHARE_DIR")  if d == "" { d = "machshare-data" } }
+func cfg_port() (p) { p = 48300  e := env("MACHSHARE_PORT")  if e != "" { p = parse_int(e) } }
+func cfg_max_bytes() (n) { n = 50  e := env("MACHSHARE_MAX_MB")  if e != "" { n = parse_int(e) }  n = n * 1024 * 1024 }
+func cfg_title() (t) { t = env("MACHSHARE_TITLE")  if t == "" { t = "machin-share" } }
+
+func db_path() (p) { p = cfg_dir() + "/meta.db" }
+func blob_path(id) (p) { p = cfg_dir() + "/blob_" + id }
+
+// db_open returns a fresh SQLite handle (one per request — machweb runs each request in
+// its own goroutine, so a shared handle would interleave; a file open is cheap). WAL +
+// a busy timeout let concurrent readers/writers coexist.
+func db_open() (db) {
+    db = sqlite_open(db_path())
+    bt := sqlite_exec(db, "PRAGMA busy_timeout=5000")
+    wal := sqlite_exec(db, "PRAGMA journal_mode=WAL")
+}
+
+func db_init() {
+    md := mkdir(cfg_dir())
+    db := db_open()
+    r := sqlite_exec(db, "CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, name TEXT, ctype TEXT, size INTEGER, kind TEXT, created INTEGER)")
+    sqlite_close(db)
+}
+
+// ---- storage ----
+
+// store_blob writes the bytes to disk under a random id and records the metadata.
+func store_blob(name, ctype, kind, data) (id) {
+    id = to_hex(rand_bytes(8))
+    w := write_file_bytes(blob_path(id), data)
+    db := db_open()
+    r := sqlite_exec(db, "INSERT INTO files (id, name, ctype, size, kind, created) VALUES (?, ?, ?, ?, ?, ?)",
+        []string{id, name, ctype, str(len(data)), kind, str(now())})
+    sqlite_close(db)
+}
+
+func list_files() (rows) {
+    db := db_open()
+    j := sqlite_query(db, "SELECT id, name, ctype, size, kind, created FROM files ORDER BY created DESC")
+    sqlite_close(db)
+    if j == "" { j = "[]" }
+    rows = parse(j, []FileRow{})
+}
+
+func get_file(id) (row, ok) {
+    ok = 0
+    db := db_open()
+    j := sqlite_query(db, "SELECT id, name, ctype, size, kind, created FROM files WHERE id = ?", []string{id})
+    sqlite_close(db)
+    if j == "" { j = "[]" }
+    rs := parse(j, []FileRow{})
+    if len(rs) > 0 { row = rs[0]  ok = 1 }
+}
+
+func delete_file(id) (ok) {
+    ok = 0
+    row, found := get_file(id)
+    if found == 0 { return }
+    rm := remove(blob_path(id))
+    db := db_open()
+    r := sqlite_exec(db, "DELETE FROM files WHERE id = ?", []string{id})
+    sqlite_close(db)
+    ok = 1
+}
+
+// ---- formatting ----
+
+func human_size(n) (s) {
+    if n < 1024 { s = str(n) + " B"  return }
+    if n < 1048576 { s = str(n / 1024) + " KB"  return }
+    s = str(n / 1048576) + " MB"
+}
+
+func pad2(n) (s) { s = str(n)  if n < 10 { s = "0" + s } }
+
+func human_time(unix) (s) {
+    f := time_fields(unix)
+    s = str(f[0]) + "-" + pad2(f[1]) + "-" + pad2(f[2]) + " " + pad2(f[3]) + ":" + pad2(f[4])
+}
+
+// minimal HTML escaping for filenames shown in the page
+func esc(s) (r) {
+    r = replace(s, "&", "&amp;")
+    r = replace(r, "<", "&lt;")
+    r = replace(r, ">", "&gt;")
+    r = replace(r, "\"", "&quot;")
+}
+
+// ---- the page ----
+
+func row_html(f) (h) {
+    icon := "&#128196;"                       // page (file)
+    if f.kind == "paste" { icon = "&#128221;" }  // memo (paste)
+    h = "<tr>" +
+        "<td>" + icon + " <a href=\"/v/" + f.id + "\">" + esc(f.name) + "</a></td>" +
+        "<td class=\"muted\">" + human_size(f.size) + "</td>" +
+        "<td class=\"muted\">" + human_time(f.created) + "</td>" +
+        "<td class=\"act\">" +
+            "<a href=\"/f/" + f.id + "\">download</a> " +
+            "<form method=\"post\" action=\"/d/" + f.id + "\" onsubmit=\"return confirm('Delete " + esc(f.name) + "?')\">" +
+                "<button type=\"submit\">delete</button></form>" +
+        "</td></tr>"
+}
+
+func page() (h) {
+    rows := list_files()
+    list := ""
+    if len(rows) == 0 {
+        list = "<tr><td colspan=\"4\" class=\"muted\">Nothing shared yet.</td></tr>"
+    } else {
+        for _, f := range rows { list = list + row_html(f) }
+    }
+    title := esc(cfg_title())
+    h = "<!doctype html><html><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+        "<title>" + title + "</title><style>" +
+        "*{box-sizing:border-box}body{font:15px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;color:#1a1a1a}" +
+        "h1{font-size:1.4rem;margin:0 0 .25rem}.sub{color:#888;margin:0 0 1.5rem}" +
+        ".card{border:1px solid #e3e3e3;border-radius:10px;padding:1rem 1.2rem;margin:0 0 1.2rem;background:#fafafa}" +
+        ".card h2{font-size:.95rem;margin:0 0 .6rem;text-transform:uppercase;letter-spacing:.03em;color:#666}" +
+        "input,textarea,button{font:inherit}textarea{width:100%;min-height:5rem;padding:.5rem;border:1px solid #ccc;border-radius:6px}" +
+        "input[type=text]{padding:.45rem;border:1px solid #ccc;border-radius:6px;width:100%}" +
+        "button{background:#1769ff;color:#fff;border:0;border-radius:6px;padding:.5rem .9rem;cursor:pointer}button:hover{background:#0b53d6}" +
+        "input[type=file]{margin:.3rem 0}.row{display:flex;gap:.6rem;align-items:center;margin-top:.5rem;flex-wrap:wrap}" +
+        "table{width:100%;border-collapse:collapse;margin-top:.3rem}td{padding:.45rem .3rem;border-top:1px solid #eee;vertical-align:middle}" +
+        ".muted{color:#999;font-size:.88rem}.act{text-align:right;white-space:nowrap}.act form{display:inline}" +
+        ".act button{background:#fff;color:#c0392b;padding:.2rem .5rem;border:1px solid #e2c4c0;font-size:.85rem}.act button:hover{background:#fdeceb}" +
+        ".act a{margin-right:.5rem}a{color:#1769ff;text-decoration:none}a:hover{text-decoration:underline}" +
+        "</style></head><body>" +
+        "<h1>" + title + "</h1><p class=\"sub\">Self-hosted file &amp; paste drop &middot; one machin binary</p>" +
+        "<div class=\"card\"><h2>Upload a file</h2>" +
+        "<form method=\"post\" action=\"/upload\" enctype=\"multipart/form-data\">" +
+        "<input type=\"file\" name=\"file\" required>" +
+        "<div class=\"row\"><button type=\"submit\">Upload</button></div></form></div>" +
+        "<div class=\"card\"><h2>Share a paste</h2>" +
+        "<form method=\"post\" action=\"/paste\">" +
+        "<input type=\"text\" name=\"name\" placeholder=\"name (optional, e.g. notes.txt)\">" +
+        "<textarea name=\"content\" placeholder=\"paste text here...\" required></textarea>" +
+        "<div class=\"row\"><button type=\"submit\">Create paste</button></div></form></div>" +
+        "<div class=\"card\"><h2>Shared</h2><table>" + list + "</table></div>" +
+        "</body></html>"
+}
+
+// ---- handlers ----
+
+func too_big_page() (h) {
+    h = "<!doctype html><meta charset=utf-8><body style=\"font:15px sans-serif;max-width:600px;margin:3rem auto\">" +
+        "<h1>Too large</h1><p>That upload exceeds the limit (" + str(cfg_max_bytes() / 1048576) + " MB). " +
+        "Raise it with <code>MACHSHARE_MAX_MB</code>.</p><p><a href=\"/\">&larr; back</a></p></body>"
+}
+
+func handle_upload(req) (res) {
+    f, ok := multipart_file(req, "file")
+    if ok == 0 {
+        res = bad_request("no file field in the upload")
+        return
+    }
+    if len(f.data) > cfg_max_bytes() {
+        res = response("413 Payload Too Large", "text/html; charset=utf-8", too_big_page())
+        return
+    }
+    name := f.filename
+    if name == "" { name = "upload.bin" }
+    ct := f.ctype
+    if ct == "" { ct = "application/octet-stream" }
+    id := store_blob(name, ct, "file", f.data)
+    res = redirect("/")
+}
+
+func handle_paste(req) (res) {
+    content := multipart_field(req, "content")
+    if content == "" {
+        // a plain <form> (no enctype) sends application/x-www-form-urlencoded, not
+        // multipart — fall back to parsing the urlencoded body.
+        content = form_value(req.body, "content")
+    }
+    if content == "" {
+        res = bad_request("empty paste")
+        return
+    }
+    name := multipart_field(req, "name")
+    if name == "" { name = form_value(req.body, "name") }
+    if name == "" { name = "paste-" + to_hex(rand_bytes(3)) + ".txt" }
+    id := store_blob(name, "text/plain; charset=utf-8", "paste", bytes(content))
+    res = redirect("/")
+}
+
+// form_value reads a field from an application/x-www-form-urlencoded body.
+func form_value(body, key) (v) {
+    v = ""
+    for _, kv := range split(body, "&") {
+        eq := index(kv, "=")
+        if eq > 0 {
+            if substr(kv, 0, eq) == key { v = url_decode(substr(kv, eq + 1, len(kv))) }
+        }
+    }
+}
+
+// serve_download streams a stored blob; inline==1 previews it, else forces a download.
+func serve_download(id, inline) (res) {
+    row, ok := get_file(id)
+    if ok == 0 {
+        res = not_found()
+        return
+    }
+    data := read_file_bytes(blob_path(id))
+    disp := "attachment"
+    if inline == 1 { disp = "inline" }
+    res = with_header(ok_bytes(row.ctype, data), "Content-Disposition", disp + "; filename=\"" + row.name + "\"")
+}
+
+func handle(req) (res) {
+    p := req.path
+    qi := index(p, "?")
+    if qi >= 0 { p = substr(p, 0, qi) }
+
+    if p == "/_health" { res = ok_json("{\"ok\":true,\"service\":\"machin-share\"}")  return }
+    if p == "/" { res = ok_html(page())  return }
+
+    if req.method == "POST" {
+        if p == "/upload" { res = handle_upload(req)  return }
+        if p == "/paste" { res = handle_paste(req)  return }
+        if has_prefix(p, "/d/") { d := delete_file(substr(p, 3, len(p)))  res = redirect("/")  return }
+    }
+
+    if has_prefix(p, "/f/") { res = serve_download(substr(p, 3, len(p)), 0)  return }
+    if has_prefix(p, "/v/") { res = serve_download(substr(p, 3, len(p)), 1)  return }
+
+    res = not_found()
+}
+
+func main() {
+    db_init()
+    port := cfg_port()
+    println("machin-share: data dir " + cfg_dir() + ", max " + str(cfg_max_bytes() / 1048576) + " MB")
+    serve(port, func(req) { return handle(req) })
+}
